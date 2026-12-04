@@ -22,6 +22,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { listDshSessionFiles, readDshSession } from '../../watcher/src/dsh-session.ts'
 import { detectLoops, describeFinding, DEFAULT_THRESHOLD, DEFAULT_WINDOW_MS } from '../../detectors/src/loop.ts'
+import { detectAttention, describeAttentionFinding } from '../../detectors/src/attention.ts'
 
 interface Args {
   root: string
@@ -31,6 +32,7 @@ interface Args {
   session?: string
   json: boolean
   limit: number
+  attention: boolean
 }
 
 function parseArgs(argv: string[]): Args {
@@ -41,11 +43,13 @@ function parseArgs(argv: string[]): Args {
     calibrate: false,
     json: false,
     limit: 25,
+    attention: true,
   }
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]
     if (a === '--calibrate') args.calibrate = true
     else if (a === '--json') args.json = true
+    else if (a === '--no-attention') args.attention = false
     else if (a === '--root') args.root = String(argv[++i] ?? args.root)
     else if (a === '--threshold') args.threshold = Number(argv[++i])
     else if (a === '--window') args.windowMs = Number(argv[++i]) * 60_000
@@ -53,7 +57,7 @@ function parseArgs(argv: string[]): Args {
     else if (a === '--limit') args.limit = Number(argv[++i])
     else if (a === '--help' || a === '-h') {
       process.stdout.write(
-        'usage: observer scan [--root DIR] [--threshold N] [--window MINUTES] [--calibrate] [--session ID] [--json] [--limit N]\n',
+        'usage: observer scan [--root DIR] [--threshold N] [--window MINUTES] [--calibrate] [--session ID] [--json] [--limit N] [--no-attention]\n',
       )
       process.exit(0)
     } else {
@@ -132,6 +136,7 @@ async function main(): Promise<void> {
     calls: number
     findings: ReturnType<typeof detectLoops>['findings']
     polling: number
+    attention: ReturnType<typeof detectAttention>['findings']
   }
   const rows: Row[] = []
 
@@ -139,6 +144,7 @@ async function main(): Promise<void> {
     const session = await readDshSession(file)
     const scan = detectLoops(session, { threshold: args.threshold, windowMs: args.windowMs })
     allSizes.push(...scan.groupSizes)
+    const attention = args.attention ? detectAttention(session, { windowMs: args.windowMs }) : { findings: [], errorsSeen: 0, todosSeen: 0 }
 
     for (const [type, n] of session.unknownTypes) {
       unknownTypes.set(type, (unknownTypes.get(type) ?? 0) + n)
@@ -151,6 +157,7 @@ async function main(): Promise<void> {
       calls: scan.callsSeen,
       findings: scan.findings,
       polling: scan.inputRepeatButOutputDiffers,
+      attention: attention.findings,
     })
   }
 
@@ -179,6 +186,7 @@ async function main(): Promise<void> {
         calls: r.calls,
         pollingGroups: r.polling,
         loops: r.findings,
+        attention: r.attention,
       })),
     }, null, 2)}\n`)
     return
@@ -189,16 +197,18 @@ async function main(): Promise<void> {
   const totalWasted = rows.reduce((n, r) => n + r.findings.reduce((m, f) => m + f.wastedBytes, 0), 0)
   const totalCalls = rows.reduce((n, r) => n + r.calls, 0)
   const totalPolling = rows.reduce((n, r) => n + r.polling, 0)
+  const totalAttention = rows.reduce((n, r) => n + r.attention.length, 0)
 
   process.stdout.write(`Observer scan — observe-only, no mutation, no model calls\n`)
   process.stdout.write(`root: ${args.root}\n`)
   process.stdout.write(`sessions: ${rows.length}   tool calls: ${totalCalls}   threshold: ${args.threshold} within ${(args.windowMs / 60000).toFixed(0)}min\n`)
   process.stdout.write(`loops found: ${totalFindings} across ${withLoops.length} sessions   repeated output: ${(totalWasted / 1048576).toFixed(2)} MB\n`)
   process.stdout.write(`input repeated but output differed (legitimate polling, NOT alarmed): ${totalPolling} groups\n`)
+  process.stdout.write(`attention findings: ${totalAttention} (retry storms, todo regressions, stalls)\n`)
 
   let shown = 0
   for (const row of rows) {
-    if (row.findings.length === 0) continue
+    if (row.findings.length === 0 && row.attention.length === 0) continue
     if (shown >= args.limit) {
       process.stdout.write(`\n… ${withLoops.length - shown} more sessions with findings (raise --limit)\n`)
       break
@@ -206,6 +216,9 @@ async function main(): Promise<void> {
     shown += 1
     const wasted = row.findings.reduce((n, f) => n + f.wastedBytes, 0)
     process.stdout.write(`\n── ${row.session.slice(0, 8)}  ${row.cwd}  [${row.origin}]  ${row.calls} calls, ${(wasted / 1024).toFixed(0)} kB repeated\n`)
+    for (const f of row.attention.slice(0, 4)) {
+      process.stdout.write(`   ${describeAttentionFinding(f)}\n`)
+    }
     for (const f of row.findings.slice(0, 6)) {
       process.stdout.write(`   ${describeFinding(f)}\n`)
       process.stdout.write(`      first seq ${f.firstSeq} -> fired seq ${f.fireSeq}; result ${f.resultBytes} B\n`)
