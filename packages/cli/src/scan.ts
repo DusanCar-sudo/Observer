@@ -20,12 +20,16 @@
 
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { listDshSessionFiles, readDshSession } from '../../watcher/src/dsh-session.ts'
+import { listSessionsBySource, readSession, type SessionSource } from '../../watcher/src/index.ts'
 import { detectLoops, describeFinding, DEFAULT_THRESHOLD, DEFAULT_WINDOW_MS } from '../../detectors/src/loop.ts'
 import { detectAttention, describeAttentionFinding } from '../../detectors/src/attention.ts'
+import { detectCost, describeCostFinding } from '../../detectors/src/cost.ts'
+import { notifyFindings } from './notify.ts'
+import { fetchGatewayStats, formatGatewayStats } from './gateway-stats.ts'
 
 interface Args {
-  root: string
+  source: SessionSource | 'all'
+  root?: string
   threshold: number
   windowMs: number
   calibrate: boolean
@@ -33,31 +37,49 @@ interface Args {
   json: boolean
   limit: number
   attention: boolean
+  cost: boolean
+  notifyOsd: boolean
+  notifyTelegram: boolean
+  gatewayStatsUrl?: string
 }
 
 function parseArgs(argv: string[]): Args {
   const args: Args = {
-    root: join(homedir(), '.dsh', 'sessions'),
+    source: 'dsh',
     threshold: DEFAULT_THRESHOLD,
     windowMs: DEFAULT_WINDOW_MS,
     calibrate: false,
     json: false,
     limit: 25,
     attention: true,
+    cost: true,
+    notifyOsd: false,
+    notifyTelegram: false,
   }
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]
     if (a === '--calibrate') args.calibrate = true
     else if (a === '--json') args.json = true
     else if (a === '--no-attention') args.attention = false
-    else if (a === '--root') args.root = String(argv[++i] ?? args.root)
+    else if (a === '--no-cost') args.cost = false
+    else if (a === '--notify-osd') args.notifyOsd = true
+    else if (a === '--notify-telegram') args.notifyTelegram = true
+    else if (a === '--gateway-stats') args.gatewayStatsUrl = String(argv[++i] ?? '')
+    else if (a === '--source') {
+      const s = String(argv[++i] ?? '')
+      if (s !== 'dsh' && s !== 'claude' && s !== 'codex' && s !== 'all') {
+        process.stderr.write(`scan: --source must be dsh|claude|codex|all, got ${s}\n`)
+        process.exit(2)
+      }
+      args.source = s
+    } else if (a === '--root') args.root = String(argv[++i] ?? '')
     else if (a === '--threshold') args.threshold = Number(argv[++i])
     else if (a === '--window') args.windowMs = Number(argv[++i]) * 60_000
     else if (a === '--session') args.session = String(argv[++i] ?? '')
     else if (a === '--limit') args.limit = Number(argv[++i])
     else if (a === '--help' || a === '-h') {
       process.stdout.write(
-        'usage: observer scan [--root DIR] [--threshold N] [--window MINUTES] [--calibrate] [--session ID] [--json] [--limit N] [--no-attention]\n',
+        'usage: observer scan [--source dsh|claude|codex|all] [--root DIR] [--threshold N] [--window MINUTES] [--calibrate] [--session ID] [--json] [--limit N] [--no-attention] [--no-cost] [--notify-osd] [--notify-telegram] [--gateway-stats URL]\n',
       )
       process.exit(0)
     } else {
@@ -115,17 +137,20 @@ function reportCalibration(sizes: number[], threshold: number): void {
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2))
+  const effectiveRoot = args.root ?? (args.source === 'dsh' ? join(homedir(), '.dsh', 'sessions') : args.source)
 
-  let files = await listDshSessionFiles(args.root)
+  let entries = await listSessionsBySource(args.source, args.root)
   // Bind to a local: narrowing on `args.session` does not survive into the callback, because TS
   // cannot know the property was not reassigned between the check and the call.
   const sessionFilter = args.session
-  if (sessionFilter) files = files.filter(f => f.includes(sessionFilter))
+  if (sessionFilter) entries = entries.filter(e => e.path.includes(sessionFilter))
 
-  if (files.length === 0) {
-    process.stderr.write(`scan: no session files found under ${args.root}\n`)
+  if (entries.length === 0) {
+    process.stderr.write(`scan: no session files found under ${effectiveRoot}\n`)
     process.exit(1)
   }
+
+  const gatewayStats = args.gatewayStatsUrl ? await fetchGatewayStats(args.gatewayStatsUrl) : null
 
   const allSizes: number[] = []
   const unknownTypes = new Map<string, number>()
@@ -137,27 +162,30 @@ async function main(): Promise<void> {
     findings: ReturnType<typeof detectLoops>['findings']
     polling: number
     attention: ReturnType<typeof detectAttention>['findings']
+    cost: ReturnType<typeof detectCost>['findings']
   }
   const rows: Row[] = []
 
-  for (const file of files) {
-    const session = await readDshSession(file)
+  for (const entry of entries) {
+    const session = await readSession(entry)
     const scan = detectLoops(session, { threshold: args.threshold, windowMs: args.windowMs })
     allSizes.push(...scan.groupSizes)
     const attention = args.attention ? detectAttention(session, { windowMs: args.windowMs }) : { findings: [], errorsSeen: 0, todosSeen: 0 }
+    const cost = args.cost ? detectCost(session, { windowMs: args.windowMs }) : { findings: [], totalResultBytes: 0 }
 
     for (const [type, n] of session.unknownTypes) {
       unknownTypes.set(type, (unknownTypes.get(type) ?? 0) + n)
     }
 
     rows.push({
-      session: session.id || file,
+      session: session.id || entry.path,
       cwd: session.cwd ?? '?',
-      origin: session.origin ?? 'root',
+      origin: session.origin ?? entry.source,
       calls: scan.callsSeen,
       findings: scan.findings,
       polling: scan.inputRepeatButOutputDiffers,
       attention: attention.findings,
+      cost: cost.findings,
     })
   }
 
@@ -172,12 +200,30 @@ async function main(): Promise<void> {
     return bw - aw
   })
 
+  if (args.notifyOsd || args.notifyTelegram) {
+    const alertLines: string[] = []
+    for (const r of rows) {
+      for (const f of r.attention) alertLines.push(`[${r.session.slice(0, 8)}] ${describeAttentionFinding(f)}`)
+      for (const f of r.cost) alertLines.push(`[${r.session.slice(0, 8)}] ${describeCostFinding(f)}`)
+      for (const f of r.findings) alertLines.push(`[${r.session.slice(0, 8)}] ${describeFinding(f)}`)
+    }
+    if (alertLines.length > 0) {
+      const res = await notifyFindings(`Observer: ${alertLines.length} finding(s)`, alertLines, {
+        osd: args.notifyOsd,
+        telegram: args.notifyTelegram,
+      })
+      for (const err of res.errors) process.stderr.write(`notify: ${err}\n`)
+    }
+  }
+
   if (args.json) {
     process.stdout.write(`${JSON.stringify({
-      root: args.root,
+      source: args.source,
+      root: effectiveRoot,
       threshold: args.threshold,
       windowMs: args.windowMs,
       sessionsScanned: rows.length,
+      ...(gatewayStats ? { gatewayStats } : {}),
       unknownRecordTypes: Object.fromEntries(unknownTypes),
       sessions: rows.map(r => ({
         session: r.session,
@@ -187,6 +233,7 @@ async function main(): Promise<void> {
         pollingGroups: r.polling,
         loops: r.findings,
         attention: r.attention,
+        cost: r.cost,
       })),
     }, null, 2)}\n`)
     return
@@ -198,19 +245,24 @@ async function main(): Promise<void> {
   const totalCalls = rows.reduce((n, r) => n + r.calls, 0)
   const totalPolling = rows.reduce((n, r) => n + r.polling, 0)
   const totalAttention = rows.reduce((n, r) => n + r.attention.length, 0)
+  const totalCost = rows.reduce((n, r) => n + r.cost.length, 0)
 
   process.stdout.write(`Observer scan — observe-only, no mutation, no model calls\n`)
-  process.stdout.write(`root: ${args.root}\n`)
+  process.stdout.write(`source: ${args.source}   root: ${effectiveRoot}\n`)
+  if (gatewayStats) {
+    process.stdout.write(`${formatGatewayStats(gatewayStats)}\n`)
+  }
   process.stdout.write(`sessions: ${rows.length}   tool calls: ${totalCalls}   threshold: ${args.threshold} within ${(args.windowMs / 60000).toFixed(0)}min\n`)
   process.stdout.write(`loops found: ${totalFindings} across ${withLoops.length} sessions   repeated output: ${(totalWasted / 1048576).toFixed(2)} MB\n`)
   process.stdout.write(`input repeated but output differed (legitimate polling, NOT alarmed): ${totalPolling} groups\n`)
-  process.stdout.write(`attention findings: ${totalAttention} (retry storms, todo regressions, stalls)\n`)
+  process.stdout.write(`attention findings: ${totalAttention} (retry storms, todo regressions, stalls)   cost/churn findings: ${totalCost}\n`)
 
+  const withAnyFindings = rows.filter(r => r.findings.length > 0 || r.attention.length > 0 || r.cost.length > 0)
   let shown = 0
   for (const row of rows) {
-    if (row.findings.length === 0 && row.attention.length === 0) continue
+    if (row.findings.length === 0 && row.attention.length === 0 && row.cost.length === 0) continue
     if (shown >= args.limit) {
-      process.stdout.write(`\n… ${withLoops.length - shown} more sessions with findings (raise --limit)\n`)
+      process.stdout.write(`\n… ${withAnyFindings.length - shown} more sessions with findings (raise --limit)\n`)
       break
     }
     shown += 1
@@ -218,6 +270,9 @@ async function main(): Promise<void> {
     process.stdout.write(`\n── ${row.session.slice(0, 8)}  ${row.cwd}  [${row.origin}]  ${row.calls} calls, ${(wasted / 1024).toFixed(0)} kB repeated\n`)
     for (const f of row.attention.slice(0, 4)) {
       process.stdout.write(`   ${describeAttentionFinding(f)}\n`)
+    }
+    for (const f of row.cost.slice(0, 4)) {
+      process.stdout.write(`   ${describeCostFinding(f)}\n`)
     }
     for (const f of row.findings.slice(0, 6)) {
       process.stdout.write(`   ${describeFinding(f)}\n`)

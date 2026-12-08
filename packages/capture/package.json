@@ -14,7 +14,8 @@
     }
   },
   "bin": {
-    "observer-tap": "./bin/tap.mjs"
+    "observer-tap": "./bin/tap.mjs",
+    "observer-capture": "./bin/capture.mjs"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

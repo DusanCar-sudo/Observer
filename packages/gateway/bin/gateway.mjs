@@ -22,6 +22,7 @@
  * protects nobody (§9.1 condition 1).
  */
 
+import http from 'node:http'
 import { startGateway } from '../dist/index.js'
 
 const DEFAULT_UPSTREAM = 'https://token-plan.ap-southeast-1.maas.aliyuncs.com'
@@ -47,6 +48,36 @@ console.log(`captures: ${gw.outDir ?? '(capture disabled)'}`)
 console.log('serve: POST /v1/chat/completions only; everything else is refused 501 (spec §9.1).')
 console.log('Ctrl-C to stop.')
 
+const statsPortRaw = arg('stats-port', '')
+let statsServer = null
+if (statsPortRaw) {
+  const statsPort = Number(statsPortRaw)
+  const listenHost = arg('listen-host', '127.0.0.1')
+  statsServer = http.createServer((req, res) => {
+    if (req.method === 'GET' && (req.url === '/stats' || req.url === '/')) {
+      const payload = {
+        origin: gw.origin,
+        stats: gw.stats(),
+        openSockets: gw.openSocketCount(),
+        capturesRecorded: gw.captureIds().length,
+        timestamp: new Date().toISOString(),
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(`${JSON.stringify(payload)}\n`)
+      return
+    }
+    if (req.method === 'GET' && req.url === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"ok":true}\n')
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end('{"error":"not_found"}\n')
+  })
+  await new Promise((resolve) => statsServer.listen(statsPort, listenHost, resolve))
+  console.log(`observer-gateway stats endpoint: http://${listenHost}:${statsPort}/stats`)
+}
+
 const statsInterval = setInterval(() => {
   console.log(`[stats] ${JSON.stringify(gw.stats())}`)
 }, Number(arg('stats-interval-ms', '30000')))
@@ -56,6 +87,9 @@ const shutdown = async (signal) => {
   if (stopping) return
   stopping = true
   clearInterval(statsInterval)
+  if (statsServer) {
+    await new Promise((resolve) => statsServer.close(() => resolve()))
+  }
   console.log(`\n${signal}: stopping. final stats: ${JSON.stringify(gw.stats())}`)
   console.log(`captures recorded: ${gw.captureIds().length}`)
   await gw.stop()
